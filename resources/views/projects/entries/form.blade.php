@@ -251,8 +251,15 @@ $entryFormConfig = [
                 <!-- Auto-Save Status Pill -->
                 <div class="flex items-center gap-1.5 text-xs text-slate-500 bg-slate-50 border border-slate-200 px-2.5 py-1 rounded-lg">
                     <span id="draft-status-indicator" class="w-2 h-2 rounded-full bg-emerald-500"></span>
-                    <span id="draft-status-text">Draft ready</span>
+                    <span id="draft-status-text">{{ ($isEdit && $activity && $activity->isDraft()) ? 'Resuming saved draft' : 'Draft ready' }}</span>
                 </div>
+
+                <a href="{{ route('programmes.hub', ['tab' => 'drafts']) }}" class="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-amber-800 hover:text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition shadow-2xs">
+                    <svg class="w-3.5 h-3.5 text-amber-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/>
+                    </svg>
+                    <span>Drafts</span>
+                </a>
 
                 <!-- Previous Submissions Button -->
                 <button type="button"
@@ -353,6 +360,7 @@ $entryFormConfig = [
             @if($isEdit)
                 @method('PUT')
             @endif
+            <input type="hidden" name="draft_token" id="draft_token_input" value="{{ ($isEdit && $activity && $activity->isDraft()) ? $activity->token : old('draft_token', '') }}">
 
             <!-- 1. Activity Overview & Metadata Card -->
             <div class="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-5">
@@ -1955,10 +1963,9 @@ $entryFormConfig = [
             <!-- Action Buttons Footer -->
             <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col sm:flex-row items-center justify-between gap-4">
                 <div class="flex items-center gap-3 w-full sm:w-auto">
-                    <button type="button" onclick="saveDraftManual()" class="px-4 py-2.5 text-xs font-semibold text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-300 rounded-xl transition cursor-pointer flex items-center gap-1.5 shadow-2xs">
-                        <span>💾 Save Draft</span>
+                    <button type="button" onclick="saveDraftManual(true)" class="px-4 py-2.5 text-xs font-semibold text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-300 rounded-xl transition cursor-pointer flex items-center gap-1.5 shadow-2xs">
+                        <span>💾 Save to Drafts</span>
                     </button>
-                    <span id="draft-status-indicator" class="text-xs text-slate-400"></span>
                 </div>
 
                 <div class="flex items-center gap-3 w-full sm:w-auto justify-end">
@@ -1969,7 +1976,7 @@ $entryFormConfig = [
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7"/>
                         </svg>
-                        <span>{{ $isEdit ? 'Update Activity Entry' : 'Submit Activity Entry' }}</span>
+                        <span>{{ ($isEdit && (!$activity || !$activity->isDraft())) ? 'Update Activity Entry' : 'Submit Activity Entry' }}</span>
                     </button>
                 </div>
             </div>
@@ -3168,14 +3175,13 @@ function updatePillarCounts() {
 }
 
 // --- Form Serialization & Sync ---
-document.getElementById('activity-entry-form').addEventListener('submit', function(e) {
+function syncAllPillarFields() {
     // Sanitize location
     const locInput = document.getElementById('activity_location_input');
     if (locInput && (locInput.value.startsWith('http://') || locInput.value.startsWith('https://'))) {
         locInput.value = '';
     }
 
-    // Sync flat text fields
     function getBulletLines(pillar, key) {
         const container = document.getElementById(`point-inputs-${pillar}-${key}`);
         if (!container) return '';
@@ -3221,7 +3227,87 @@ document.getElementById('activity-entry-form').addEventListener('submit', functi
     document.getElementById('flat_collab_cross_learning').value = getBulletLines(5, 'cross_learning');
     const p5Narr = document.getElementById('pillar_5_narrative');
     if (p5Narr) document.getElementById('flat_collab_narrative').value = p5Narr.value.trim();
+}
+
+document.getElementById('activity-entry-form').addEventListener('submit', function(e) {
+    syncAllPillarFields();
+    if (typeof clearStoredDraft === 'function') {
+        clearStoredDraft();
+    }
 });
+
+// --- Server-Backed Drafts Folder Autosave & Manual Save ---
+const isDraftableForm = {{ (!$isEdit || ($activity && $activity->isDraft())) ? 'true' : 'false' }};
+let draftSaveTimer = null;
+let isSavingDraft = false;
+
+async function saveDraftToServer(redirectToDrafts = false) {
+    syncAllPillarFields();
+    const form = document.getElementById('activity-entry-form');
+    const statusText = document.getElementById('draft-status-text');
+    const indicator = document.getElementById('draft-status-indicator');
+
+    if (statusText) statusText.textContent = 'Saving to Drafts...';
+    if (indicator) indicator.className = 'w-2 h-2 rounded-full bg-amber-400 animate-pulse';
+
+    if (!isDraftableForm && !redirectToDrafts) {
+        return;
+    }
+
+    if (isSavingDraft) return;
+    isSavingDraft = true;
+
+    try {
+        const formData = new FormData(form);
+        formData.delete('_method');
+
+        const response = await fetch('{{ route("programmes.activities.save_draft") }}', {
+            method: 'POST',
+            headers: {
+                'Accept': 'application/json',
+                'X-CSRF-TOKEN': '{{ csrf_token() }}'
+            },
+            body: formData
+        });
+
+        if (response.ok) {
+            const data = await response.json();
+            if (data.token) {
+                const tokenInput = document.getElementById('draft_token_input');
+                if (tokenInput) tokenInput.value = data.token;
+            }
+            if (statusText) statusText.textContent = 'Saved to Drafts ' + (data.saved_at || '');
+            if (indicator) indicator.className = 'w-2 h-2 rounded-full bg-emerald-500';
+
+            if (redirectToDrafts) {
+                window.location.href = '{{ route("programmes.hub", ["tab" => "drafts"]) }}';
+                return;
+            }
+        } else {
+            if (statusText) statusText.textContent = 'Draft saved locally';
+            if (indicator) indicator.className = 'w-2 h-2 rounded-full bg-amber-500';
+        }
+    } catch (e) {
+        if (statusText) statusText.textContent = 'Draft saved locally';
+        if (indicator) indicator.className = 'w-2 h-2 rounded-full bg-amber-500';
+    } finally {
+        isSavingDraft = false;
+    }
+}
+
+if (isDraftableForm) {
+    const activityFormEl = document.getElementById('activity-entry-form');
+    if (activityFormEl) {
+        const scheduleAutoDraft = () => {
+            clearTimeout(draftSaveTimer);
+            draftSaveTimer = setTimeout(() => {
+                saveDraftToServer(false);
+            }, 2500);
+        };
+        activityFormEl.addEventListener('input', scheduleAutoDraft);
+        activityFormEl.addEventListener('change', scheduleAutoDraft);
+    }
+}
 
 // --- Autosave Drafts & Resume Engine (Minimalist & Resilient) ---
 window.recentSubmittedEntries = @json($recentSubmittedJson);
@@ -3363,9 +3449,12 @@ function saveDraftToStorage() {
     }
 }
 
-function saveDraftManual() {
+function saveDraftManual(redirectToDrafts = false) {
     saveDraftToStorage();
-    showToast('Draft saved successfully.');
+    saveDraftToServer(redirectToDrafts);
+    if (!redirectToDrafts) {
+        showToast('Draft saved to Drafts folder.');
+    }
 }
 
 function getStoredDraft() {

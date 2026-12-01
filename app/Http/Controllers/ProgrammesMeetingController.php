@@ -327,11 +327,24 @@ class ProgrammesMeetingController extends Controller
         $departments = Project::where('is_department', true)->with(['children.activityEntries', 'children.users', 'users', 'activityEntries'])->orderBy('name')->get();
 
         // 2. Interval & Project Filtering
-        $interval = $request->query('interval', 'all'); // 'all', 'day', 'month', 'quarter', 'year', 'custom'
+        $interval = $request->query('interval'); // 'all', 'day', 'month', 'quarter', 'year', 'custom'
+        if (!$interval) {
+            if ($request->has('quarter')) {
+                $interval = 'quarter';
+            } elseif ($request->has('month')) {
+                $interval = 'month';
+            } elseif ($request->has('from_date') && $request->has('to_date')) {
+                $interval = 'custom';
+            } elseif ($request->has('date')) {
+                $interval = 'day';
+            } else {
+                $interval = 'all';
+            }
+        }
         $selectedProjectId = $request->query('project_id');
         $search = $request->query('q');
 
-        $activitiesQuery = ActivityEntry::with(['project.parent', 'user'])->latest('activity_date');
+        $activitiesQuery = ActivityEntry::with(['project.parent', 'user'])->submitted()->latest('activity_date');
 
         if (!$isSuperAdmin && $user) {
             $activitiesQuery->forUser($user);
@@ -378,11 +391,19 @@ class ProgrammesMeetingController extends Controller
         // All users for Super Admin management features
         $allUsers = $isSuperAdmin ? User::with('projects')->orderBy('name')->get() : collect();
 
-        // Active Tab (dashboard, activities, projects, staff, matrix)
+        // Active Tab (dashboard, activities, drafts, projects, staff, matrix)
         $currentTab = $request->query('tab', 'dashboard');
 
+        // User's Drafts Folder (all unfinished/saved drafts)
+        $drafts = ActivityEntry::with(['project.parent', 'user'])
+            ->drafts()
+            ->when($user, fn($q) => $q->where('user_id', $user->id))
+            ->latest('updated_at')
+            ->paginate(15, ['*'], 'drafts_page')
+            ->withQueryString();
+
         // 3. Compute High-Level Metrics for Key Metric Cards
-        $allActivitiesInScope = ActivityEntry::with(['project', 'user']);
+        $allActivitiesInScope = ActivityEntry::with(['project', 'user'])->submitted();
         if (!$isSuperAdmin && $user) {
             $allActivitiesInScope->forUser($user);
         }
@@ -450,6 +471,7 @@ class ProgrammesMeetingController extends Controller
             'projects' => $projects,
             'departments' => $departments,
             'activities' => $activities,
+            'drafts' => $drafts,
             'submissions' => $submissions,
             'slidesConfig' => self::$slidesConfig,
             'interval' => $interval,
@@ -629,10 +651,131 @@ class ProgrammesMeetingController extends Controller
                 ? 'date_range'
                 : 'single_day';
         }
+        $validated['status'] = ActivityEntry::STATUS_SUBMITTED;
+
+        $draftToken = $request->input('draft_token');
+        if ($draftToken) {
+            $existingDraft = ActivityEntry::drafts()
+                ->where('token', $draftToken)
+                ->where('user_id', $user->id)
+                ->first();
+            if ($existingDraft) {
+                $existingDraft->update($validated);
+                return redirect()->route('programmes.hub')->with('success', "Activity '{$existingDraft->activity_title}' logged successfully.");
+            }
+        }
 
         $entry = ActivityEntry::create($validated);
 
         return redirect()->route('programmes.hub')->with('success', "Activity '{$entry->activity_title}' logged successfully.");
+    }
+
+    /**
+     * Save or autosave an unfinished activity entry into the Drafts folder.
+     */
+    public function saveDraft(Request $request)
+    {
+        $this->ensureDatabaseReady();
+        $user = Auth::user();
+
+        $validated = $request->validate([
+            'project_id' => 'nullable|exists:projects,id',
+            'activity_title' => 'nullable|string|max:255',
+            'activity_type' => 'nullable|string|max:50',
+            'period_type' => 'nullable|string|max:50',
+            'activity_date' => 'nullable|date',
+            'start_date' => 'nullable|date',
+            'end_date' => 'nullable|date',
+            'period_cadence' => 'nullable|string|max:100',
+            'location' => 'nullable|string|max:255',
+            'venue' => 'nullable|string|max:255',
+            'reporting_period' => 'nullable|string|max:255',
+            'period_granularity' => 'nullable|string|in:day,month,quarter,year',
+
+            'pillar_1_achievements' => 'nullable|array',
+            'pillar_1_narrative' => 'nullable|string',
+            'pillar_2_challenges' => 'nullable|array',
+            'pillar_2_narrative' => 'nullable|string',
+            'pillar_3_learning' => 'nullable|array',
+            'pillar_3_narrative' => 'nullable|string',
+            'pillar_4_monitoring' => 'nullable|array',
+            'pillar_4_narrative' => 'nullable|string',
+            'pillar_5_collaboration' => 'nullable|array',
+            'pillar_5_narrative' => 'nullable|string',
+
+            'achievements_milestones' => 'nullable|string',
+            'achievements_impact' => 'nullable|string',
+            'achievements_stories' => 'nullable|string',
+            'achievements_points' => 'nullable|string',
+            'achievements_narrative' => 'nullable|string',
+
+            'challenges_operational' => 'nullable|string',
+            'challenges_resources' => 'nullable|string',
+            'challenges_risks' => 'nullable|string',
+            'challenges_points' => 'nullable|string',
+            'challenges_narrative' => 'nullable|string',
+
+            'learning_lessons' => 'nullable|string',
+            'learning_feedback' => 'nullable|string',
+            'learning_innovation' => 'nullable|string',
+            'learning_points' => 'nullable|string',
+            'learning_narrative' => 'nullable|string',
+
+            'mne_performance' => 'nullable|string',
+            'mne_data_quality' => 'nullable|string',
+            'mne_evaluation_plans' => 'nullable|string',
+            'mne_points' => 'nullable|string',
+            'mne_narrative' => 'nullable|string',
+
+            'collab_projects' => 'nullable|string',
+            'collab_partnerships' => 'nullable|string',
+            'collab_cross_learning' => 'nullable|string',
+            'collab_points' => 'nullable|string',
+            'collab_narrative' => 'nullable|string',
+        ]);
+
+        if (!empty($validated['project_id']) && !$user->canAccessProject($validated['project_id'])) {
+            abort(403, 'Unauthorized. You are not assigned to this project.');
+        }
+
+        $validated['location'] = $validated['location'] ?? $request->input('venue') ?? null;
+        unset($validated['venue']);
+        $validated['user_id'] = $user->id;
+        $validated['status'] = ActivityEntry::STATUS_DRAFT;
+        $validated['activity_type'] = $validated['activity_type'] ?? 'activity';
+
+        $draftToken = $request->input('draft_token') ?: $request->input('token');
+        $entry = null;
+
+        if ($draftToken) {
+            $entry = ActivityEntry::drafts()
+                ->where('token', $draftToken)
+                ->where(function ($q) use ($user) {
+                    $q->where('user_id', $user->id);
+                    if ($user->hasAdminAccess()) {
+                        $q->orWhereNotNull('id');
+                    }
+                })
+                ->first();
+        }
+
+        if ($entry) {
+            $entry->update($validated);
+        } else {
+            $entry = ActivityEntry::create($validated);
+        }
+
+        if ($request->expectsJson()) {
+            return response()->json([
+                'success' => true,
+                'token' => $entry->token,
+                'saved_at' => $entry->updated_at->format('H:i'),
+                'edit_url' => route('programmes.activities.edit', $entry->token),
+            ]);
+        }
+
+        return redirect()->route('programmes.hub', ['tab' => 'drafts'])
+            ->with('success', 'Draft saved to your Drafts folder.');
     }
 
     /**
@@ -661,15 +804,20 @@ class ProgrammesMeetingController extends Controller
         $user = Auth::user();
         $activity = ActivityEntry::with('project')->where('token', $token)->firstOrFail();
 
-        if ($user && !$user->canAccessProject($activity->project_id)) {
-            abort(403, 'Unauthorized.');
+        if ($user) {
+            $canAccess = $activity->project_id
+                ? $user->canAccessProject($activity->project_id)
+                : ($activity->user_id === $user->id || $user->hasAdminAccess());
+            if (!$canAccess) {
+                abort(403, 'Unauthorized.');
+            }
         }
 
         $projects = $user->hasAdminAccess()
             ? Project::active()->with(['parent', 'children'])->orderBy('name')->get()
             : Project::active()->with(['parent', 'children'])->forUser($user)->orderBy('name')->get();
 
-        return view('programmes.activity_entry_form', [
+        return view('projects.entries.form', [
             'projects' => $projects,
             'preselectedProject' => $activity->project,
             'slidesConfig' => self::$slidesConfig,
@@ -687,7 +835,10 @@ class ProgrammesMeetingController extends Controller
         $user = Auth::user();
         $activity = ActivityEntry::where('token', $token)->firstOrFail();
 
-        if (!$user->canAccessProject($activity->project_id)) {
+        $canAccess = $activity->project_id
+            ? $user->canAccessProject($activity->project_id)
+            : ($activity->user_id === $user->id || $user->hasAdminAccess());
+        if (!$canAccess) {
             abort(403, 'Unauthorized.');
         }
 
@@ -772,9 +923,16 @@ class ProgrammesMeetingController extends Controller
                 : 'single_day';
         }
 
+        $wasDraft = $activity->isDraft();
+        $validated['status'] = ActivityEntry::STATUS_SUBMITTED;
+
         $activity->update($validated);
 
-        return redirect()->route('programmes.hub')->with('success', "Activity '{$activity->activity_title}' updated successfully.");
+        $msg = $wasDraft
+            ? "Draft '{$activity->activity_title}' submitted successfully."
+            : "Activity '{$activity->activity_title}' updated successfully.";
+
+        return redirect()->route('programmes.hub')->with('success', $msg);
     }
 
     /**
@@ -785,13 +943,21 @@ class ProgrammesMeetingController extends Controller
         $user = Auth::user();
         $activity = ActivityEntry::where('token', $token)->firstOrFail();
 
-        if (!$user->canAccessProject($activity->project_id)) {
+        $canAccess = $activity->project_id
+            ? $user->canAccessProject($activity->project_id)
+            : ($activity->user_id === $user->id || $user->hasAdminAccess());
+        if (!$canAccess) {
             abort(403, 'Unauthorized.');
         }
 
+        $wasDraft = $activity->isDraft();
         $activity->delete();
 
-        return redirect()->back(fallback: route('programmes.hub', ['tab' => 'activities']))->with('success', 'Activity entry deleted successfully.');
+        $fallback = $wasDraft
+            ? route('programmes.hub', ['tab' => 'drafts'])
+            : route('programmes.hub', ['tab' => 'activities']);
+
+        return redirect()->back(fallback: $fallback)->with('success', $wasDraft ? 'Draft deleted successfully.' : 'Activity entry deleted successfully.');
     }
 
     /**
@@ -1117,7 +1283,20 @@ class ProgrammesMeetingController extends Controller
         }
 
         // 2. Determine interval filter
-        $interval = $request->query('interval', 'all');
+        $interval = $request->query('interval');
+        if (!$interval) {
+            if ($request->has('quarter')) {
+                $interval = 'quarter';
+            } elseif ($request->has('month')) {
+                $interval = 'month';
+            } elseif ($request->has('from_date') && $request->has('to_date')) {
+                $interval = 'custom';
+            } elseif ($request->has('date')) {
+                $interval = 'day';
+            } else {
+                $interval = 'all';
+            }
+        }
         $filterParams = [
             'date' => $request->query('date', now()->toDateString()),
             'month' => (int) $request->query('month', now()->month),
@@ -1216,7 +1395,7 @@ class ProgrammesMeetingController extends Controller
             $totalEntriesCount = 0;
 
             foreach ($unitProjects as $pItem) {
-                $entriesQuery = $pItem->activityEntries();
+                $entriesQuery = $pItem->activityEntries()->submitted();
                 if ($interval !== 'all') {
                     $entriesQuery->filterInterval($interval, $filterParams);
                 }
@@ -1336,13 +1515,27 @@ class ProgrammesMeetingController extends Controller
             ];
         }
 
-        // Period title for slides
+        // Period title for slides and exports
         $periodTitle = match ($interval) {
             'day' => 'Day: ' . Carbon::parse($filterParams['date'])->format('d M Y'),
             'month' => Carbon::create($filterParams['year'], $filterParams['month'], 1)->format('F Y'),
-            'quarter' => "Quarter {$filterParams['quarter']} {$filterParams['year']}",
+            'quarter' => (function () use ($filterParams) {
+                $q = (int) ($filterParams['quarter'] ?? ceil(now()->month / 3));
+                $qMonths = match ($q) {
+                    1 => 'January - March',
+                    2 => 'April - June',
+                    3 => 'July - September',
+                    4 => 'October - December',
+                    default => '',
+                };
+                return "Quarter {$q}" . ($qMonths ? " ({$qMonths})" : '') . " {$filterParams['year']}";
+            })(),
             'year' => "Annual {$filterParams['year']}",
-            default => 'Quarter 2 April, May, June 2026',
+            'custom' => (!empty($filterParams['from_date']) && !empty($filterParams['to_date']))
+                ? Carbon::parse($filterParams['from_date'])->format('d M Y') . ' — ' . Carbon::parse($filterParams['to_date'])->format('d M Y')
+                : 'Custom Date Range',
+            'all' => 'All Time Comprehensive Review' . (!empty($filterParams['year']) && $request->has('year') ? " ({$filterParams['year']})" : ''),
+            default => 'All Time Comprehensive Review',
         };
 
         return [
@@ -1354,6 +1547,135 @@ class ProgrammesMeetingController extends Controller
             'isSingleProject' => (bool) $singleProject,
             'singleProject' => $singleProject,
         ];
+    }
+
+    /**
+     * Build balanced, paginated slide batches for Consolidated Presentation PDF to prevent DomPDF overflow/blank pages.
+     */
+    public static function buildConsolidatedSlideBatches(array $projectDataList, array $slidesConfig, int $maxPointsPerSection = 4): array
+    {
+        $projectPairs = !empty($projectDataList) ? array_chunk($projectDataList, 2) : [[]];
+        $slideDeck = [];
+
+        foreach ($slidesConfig as $slideKey => $slide) {
+            foreach ($projectPairs as $pairIdx => $pairProjects) {
+                $maxParts = 1;
+                foreach ($pairProjects as $pData) {
+                    $sections = $pData['theme_sections'][$slideKey] ?? [];
+                    foreach ($sections as $sec) {
+                        $cnt = count($sec['points'] ?? []);
+                        $parts = (int) ceil($cnt / $maxPointsPerSection);
+                        if ($parts > $maxParts) {
+                            $maxParts = $parts;
+                        }
+                    }
+                    $themePts = $pData['theme_points'][$slideKey] ?? [];
+                    $ptsParts = (int) ceil(count($themePts) / ($maxPointsPerSection * 2));
+                    if ($ptsParts > $maxParts) {
+                        $maxParts = $ptsParts;
+                    }
+                }
+
+                for ($part = 0; $part < $maxParts; $part++) {
+                    $chunkProjectsData = [];
+                    foreach ($pairProjects as $pData) {
+                        $pCopy = $pData;
+                        $pCopy['theme_sections'][$slideKey] = [];
+                        $sections = $pData['theme_sections'][$slideKey] ?? [];
+
+                        foreach ($sections as $itemKey => $sec) {
+                            $allPts = $sec['points'] ?? [];
+                            $slicePts = array_slice($allPts, $part * $maxPointsPerSection, $maxPointsPerSection);
+                            $secCopy = $sec;
+                            $secCopy['points'] = $slicePts;
+
+                            if ($part !== $maxParts - 1) {
+                                $secCopy['media_links'] = [];
+                            }
+                            if ($part < $maxParts - 1) {
+                                $secCopy['narrative'] = '';
+                            }
+                            $pCopy['theme_sections'][$slideKey][$itemKey] = $secCopy;
+                        }
+
+                        $themePts = $pData['theme_points'][$slideKey] ?? [];
+                        $pCopy['theme_points'][$slideKey] = array_slice($themePts, $part * ($maxPointsPerSection * 2), $maxPointsPerSection * 2);
+
+                        if ($part < $maxParts - 1) {
+                            $pCopy['theme_narrative_text'][$slideKey] = '';
+                        }
+
+                        $chunkProjectsData[] = $pCopy;
+                    }
+
+                    $slideDeck[] = [
+                        'slideKey' => $slideKey,
+                        'slide' => $slide,
+                        'pairIdx' => $pairIdx,
+                        'totalPairs' => count($projectPairs),
+                        'part' => $part + 1,
+                        'totalParts' => $maxParts,
+                        'projects' => $chunkProjectsData,
+                    ];
+                }
+            }
+        }
+
+        return $slideDeck;
+    }
+
+    /**
+     * Build balanced, paginated slide batches for Single Isolated Project PDF to prevent overflow.
+     */
+    public static function buildSingleProjectSlideBatches(array $pData, array $slidesConfig, int $maxPointsPerSection = 6): array
+    {
+        $slideDeck = [];
+
+        foreach ($slidesConfig as $slideKey => $slide) {
+            $sections = $pData['theme_sections'][$slideKey] ?? [];
+            $maxParts = 1;
+            foreach ($sections as $sec) {
+                $cnt = count($sec['points'] ?? []);
+                $parts = (int) ceil($cnt / $maxPointsPerSection);
+                if ($parts > $maxParts) {
+                    $maxParts = $parts;
+                }
+            }
+
+            for ($part = 0; $part < $maxParts; $part++) {
+                $pCopy = $pData;
+                $pCopy['theme_sections'][$slideKey] = [];
+
+                foreach ($sections as $itemKey => $sec) {
+                    $allPts = $sec['points'] ?? [];
+                    $slicePts = array_slice($allPts, $part * $maxPointsPerSection, $maxPointsPerSection);
+                    $secCopy = $sec;
+                    $secCopy['points'] = $slicePts;
+
+                    if ($part !== $maxParts - 1) {
+                        $secCopy['media_links'] = [];
+                    }
+                    if ($part < $maxParts - 1) {
+                        $secCopy['narrative'] = '';
+                    }
+                    $pCopy['theme_sections'][$slideKey][$itemKey] = $secCopy;
+                }
+
+                if ($part < $maxParts - 1) {
+                    $pCopy['theme_narrative_text'][$slideKey] = '';
+                }
+
+                $slideDeck[] = [
+                    'slideKey' => $slideKey,
+                    'slide' => $slide,
+                    'part' => $part + 1,
+                    'totalParts' => $maxParts,
+                    'pData' => $pCopy,
+                ];
+            }
+        }
+
+        return $slideDeck;
     }
 
     /**
@@ -1638,35 +1960,60 @@ class ProgrammesMeetingController extends Controller
     }
 
     /**
-     * Export Consolidated PowerPoint-Style Presentation PDF (16:9 Landscape) with Transposed Matrix Layout.
+     * Export Consolidated Programmes Report PDF (Standard A4 Portrait).
      */
     public function exportConsolidatedPresentation(Request $request): Response
     {
+        @ini_set('memory_limit', '512M');
+        @set_time_limit(180);
+
+        $fontDir = storage_path('fonts');
+        if (!is_dir($fontDir)) {
+            @mkdir($fontDir, 0775, true);
+        }
+
         $data = $this->getAggregatedPresentationData($request);
+
+        $logo3Path = public_path('logos/logo3.png');
+        $logo3Base64 = file_exists($logo3Path) ? 'data:image/png;base64,' . base64_encode(file_get_contents($logo3Path)) : '';
+
+        $chrootPaths = array_values(array_filter([
+            realpath(base_path()) ?: base_path(),
+            base_path(),
+            public_path(),
+            storage_path(),
+            sys_get_temp_dir(),
+        ]));
 
         $pdf = Pdf::loadView('pdf.consolidated_presentation_pdf', [
             'projects' => $data['projects'],
             'projectDataList' => $data['projectDataList'],
             'slidesConfig' => $data['slidesConfig'],
             'meetingTitle' => 'Play It Forward Zambia',
-            'meetingSubtitle' => 'Programmes Meeting',
+            'meetingSubtitle' => 'Programmes Report',
             'quarter' => $data['periodTitle'],
             'generatedDate' => now()->format('F j, Y'),
             'isSingleProject' => false,
-        ])->setPaper('a4', 'landscape')
+            'logo3Base64' => $logo3Base64,
+        ])->setPaper('a4', 'portrait')
           ->setOption([
               'isHtml5ParserEnabled' => true,
               'isRemoteEnabled' => true,
               'defaultFont' => 'Helvetica',
+              'fontDir' => $fontDir,
+              'fontCache' => $fontDir,
+              'tempDir' => sys_get_temp_dir(),
+              'chroot' => $chrootPaths,
           ]);
 
-        $filename = 'PIFZ_Consolidated_Presentation_' . date('Ymd_His') . '.pdf';
+        $periodSlug = Str::slug($data['periodTitle']);
+        $filename = 'PIFZ_Programmes_Report_' . ($periodSlug ? $periodSlug . '_' : '') . date('Ymd_His') . '.pdf';
 
         return $pdf->download($filename);
     }
 
     /**
-     * Export Isolated Single Project Presentation PDF (16:9 Landscape).
+     * Export Isolated Single Project Report PDF (Standard A4 Portrait).
      */
     public function exportSingleProjectPdf(Request $request, Project $project): Response
     {
@@ -1675,7 +2022,26 @@ class ProgrammesMeetingController extends Controller
             abort(403, 'Unauthorized.');
         }
 
+        @ini_set('memory_limit', '512M');
+        @set_time_limit(180);
+
+        $fontDir = storage_path('fonts');
+        if (!is_dir($fontDir)) {
+            @mkdir($fontDir, 0775, true);
+        }
+
         $data = $this->getAggregatedPresentationData($request, $project);
+
+        $logo3Path = public_path('logos/logo3.png');
+        $logo3Base64 = file_exists($logo3Path) ? 'data:image/png;base64,' . base64_encode(file_get_contents($logo3Path)) : '';
+
+        $chrootPaths = array_values(array_filter([
+            realpath(base_path()) ?: base_path(),
+            base_path(),
+            public_path(),
+            storage_path(),
+            sys_get_temp_dir(),
+        ]));
 
         $pdf = Pdf::loadView('pdf.single_project_presentation_pdf', [
             'project' => $project,
@@ -1683,37 +2049,68 @@ class ProgrammesMeetingController extends Controller
             'slidesConfig' => $data['slidesConfig'],
             'periodTitle' => $data['periodTitle'],
             'generatedDate' => now()->format('d M Y, H:i'),
-        ])->setPaper('a4', 'landscape')
+            'logo3Base64' => $logo3Base64,
+        ])->setPaper('a4', 'portrait')
           ->setOption([
               'isHtml5ParserEnabled' => true,
               'isRemoteEnabled' => true,
               'defaultFont' => 'Helvetica',
+              'fontDir' => $fontDir,
+              'fontCache' => $fontDir,
+              'tempDir' => sys_get_temp_dir(),
+              'chroot' => $chrootPaths,
           ]);
 
-        $filename = Str::slug($project->name . '_Presentation') . '_' . date('Ymd_His') . '.pdf';
+        $periodSlug = Str::slug($data['periodTitle']);
+        $filename = Str::slug($project->name . '_Report') . '_' . ($periodSlug ? $periodSlug . '_' : '') . date('Ymd_His') . '.pdf';
 
         return $pdf->download($filename);
     }
 
     /**
-     * Legacy Single PDF export by token.
+     * Legacy Single PDF export by token (Standard A4 Portrait).
      */
     public function exportSinglePdfByToken(string $token): Response
     {
         $submission = ProjectSubmission::where('token', $token)->firstOrFail();
 
+        @ini_set('memory_limit', '512M');
+        @set_time_limit(180);
+
+        $fontDir = storage_path('fonts');
+        if (!is_dir($fontDir)) {
+            @mkdir($fontDir, 0775, true);
+        }
+
+        $logo3Path = public_path('logos/logo3.png');
+        $logo3Base64 = file_exists($logo3Path) ? 'data:image/png;base64,' . base64_encode(file_get_contents($logo3Path)) : '';
+
+        $chrootPaths = array_values(array_filter([
+            realpath(base_path()) ?: base_path(),
+            base_path(),
+            public_path(),
+            storage_path(),
+            sys_get_temp_dir(),
+        ]));
+
         $pdf = Pdf::loadView('pdf.single_project_presentation_pdf', [
             'submission' => $submission,
             'slidesConfig' => self::$slidesConfig,
+            'periodTitle' => $submission->reporting_period ?? 'All Time Comprehensive Review',
             'generatedDate' => now()->format('d M Y, H:i'),
-        ])->setPaper('a4', 'landscape')
+            'logo3Base64' => $logo3Base64,
+        ])->setPaper('a4', 'portrait')
           ->setOption([
               'isHtml5ParserEnabled' => true,
               'isRemoteEnabled' => true,
               'defaultFont' => 'Helvetica',
+              'fontDir' => $fontDir,
+              'fontCache' => $fontDir,
+              'tempDir' => sys_get_temp_dir(),
+              'chroot' => $chrootPaths,
           ]);
 
-        $filename = Str::slug($submission->project_name . '_Meeting_Slides') . '.pdf';
+        $filename = Str::slug($submission->project_name . '_Report') . '_' . date('Ymd_His') . '.pdf';
 
         return $pdf->download($filename);
     }

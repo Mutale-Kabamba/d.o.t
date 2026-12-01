@@ -13,6 +13,9 @@ class ActivityEntry extends Model
 {
     use HasFactory;
 
+    public const STATUS_DRAFT = 'draft';
+    public const STATUS_SUBMITTED = 'submitted';
+
     protected $guarded = ['id'];
 
     protected $casts = [
@@ -31,6 +34,9 @@ class ActivityEntry extends Model
         static::creating(function ($entry) {
             if (empty($entry->token)) {
                 $entry->token = (string) Str::uuid();
+            }
+            if (empty($entry->status)) {
+                $entry->status = self::STATUS_SUBMITTED;
             }
             if (empty($entry->activity_type)) {
                 $entry->activity_type = 'activity';
@@ -864,6 +870,32 @@ class ActivityEntry extends Model
         return $query->whereHas('project.users', function ($q) use ($user) {
             $q->where('users.id', $user->id);
         });
+    }
+
+    /**
+     * Check if the entry is still an unfinished draft.
+     */
+    public function isDraft(): bool
+    {
+        return $this->status === self::STATUS_DRAFT;
+    }
+
+    /**
+     * Scope to only submitted (completed) activity entries.
+     */
+    public function scopeSubmitted(Builder $query): Builder
+    {
+        return $query->where(function ($q) {
+            $q->where('status', self::STATUS_SUBMITTED)->orWhereNull('status');
+        });
+    }
+
+    /**
+     * Scope to only draft activity entries.
+     */
+    public function scopeDrafts(Builder $query): Builder
+    {
+        return $query->where('status', self::STATUS_DRAFT);
     }
 
     /**
