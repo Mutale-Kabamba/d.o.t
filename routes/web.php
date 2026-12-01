@@ -34,6 +34,7 @@ Route::middleware('auth')->group(function () {
 
     // Continuous Activity Logging CRUD
     Route::get('/programmes-meeting/activities/create', [ProgrammesMeetingController::class, 'createActivity'])->name('programmes.activities.create');
+    Route::post('/programmes-meeting/activities/save-draft', [ProgrammesMeetingController::class, 'saveDraft'])->name('programmes.activities.save_draft');
     Route::post('/programmes-meeting/activities', [ProgrammesMeetingController::class, 'storeActivity'])->name('programmes.activities.store');
     Route::get('/programmes-meeting/activities/{token}', [ProgrammesMeetingController::class, 'showActivity'])->name('programmes.activities.show');
     Route::get('/programmes-meeting/activities/{token}/edit', [ProgrammesMeetingController::class, 'editActivity'])->name('programmes.activities.edit');

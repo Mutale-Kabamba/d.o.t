@@ -331,7 +331,7 @@ class ProgrammesMeetingController extends Controller
         $selectedProjectId = $request->query('project_id');
         $search = $request->query('q');
 
-        $activitiesQuery = ActivityEntry::with(['project.parent', 'user'])->latest('activity_date');
+        $activitiesQuery = ActivityEntry::with(['project.parent', 'user'])->submitted()->latest('activity_date');
 
         if (!$isSuperAdmin && $user) {
             $activitiesQuery->forUser($user);
@@ -378,11 +378,19 @@ class ProgrammesMeetingController extends Controller
         // All users for Super Admin management features
         $allUsers = $isSuperAdmin ? User::with('projects')->orderBy('name')->get() : collect();
 
-        // Active Tab (dashboard, activities, projects, staff, matrix)
+        // Active Tab (dashboard, activities, drafts, projects, staff, matrix)
         $currentTab = $request->query('tab', 'dashboard');
 
+        // User's Drafts Folder (all unfinished/saved drafts)
+        $drafts = ActivityEntry::with(['project.parent', 'user'])
+            ->drafts()
+            ->when($user, fn($q) => $q->where('user_id', $user->id))
+            ->latest('updated_at')
+            ->paginate(15, ['*'], 'drafts_page')
+            ->withQueryString();
+
         // 3. Compute High-Level Metrics for Key Metric Cards
-        $allActivitiesInScope = ActivityEntry::with(['project', 'user']);
+        $allActivitiesInScope = ActivityEntry::with(['project', 'user'])->submitted();
         if (!$isSuperAdmin && $user) {
             $allActivitiesInScope->forUser($user);
         }
@@ -450,6 +458,7 @@ class ProgrammesMeetingController extends Controller
             'projects' => $projects,
             'departments' => $departments,
             'activities' => $activities,
+            'drafts' => $drafts,
             'submissions' => $submissions,
             'slidesConfig' => self::$slidesConfig,
             'interval' => $interval,
@@ -613,10 +622,131 @@ class ProgrammesMeetingController extends Controller
                 ? 'date_range'
                 : 'single_day';
         }
+        $validated['status'] = ActivityEntry::STATUS_SUBMITTED;
+
+        $draftToken = $request->input('draft_token');
+        if ($draftToken) {
+            $existingDraft = ActivityEntry::drafts()
+                ->where('token', $draftToken)
+                ->where('user_id', $user->id)
+                ->first();
+            if ($existingDraft) {
+                $existingDraft->update($validated);
+                return redirect()->route('programmes.hub')->with('success', "Activity '{$existingDraft->activity_title}' logged successfully.");
+            }
+        }
 
         $entry = ActivityEntry::create($validated);
 
         return redirect()->route('programmes.hub')->with('success', "Activity '{$entry->activity_title}' logged successfully.");
+    }
+
+    /**
+     * Save or autosave an unfinished activity entry into the Drafts folder.
+     */
+    public function saveDraft(Request $request)
+    {
+        $this->ensureDatabaseReady();
+        $user = Auth::user();
+
+        $validated = $request->validate([
+            'project_id' => 'nullable|exists:projects,id',
+            'activity_title' => 'nullable|string|max:255',
+            'activity_type' => 'nullable|string|max:50',
+            'period_type' => 'nullable|string|max:50',
+            'activity_date' => 'nullable|date',
+            'start_date' => 'nullable|date',
+            'end_date' => 'nullable|date',
+            'period_cadence' => 'nullable|string|max:100',
+            'location' => 'nullable|string|max:255',
+            'venue' => 'nullable|string|max:255',
+            'reporting_period' => 'nullable|string|max:255',
+            'period_granularity' => 'nullable|string|in:day,month,quarter,year',
+
+            'pillar_1_achievements' => 'nullable|array',
+            'pillar_1_narrative' => 'nullable|string',
+            'pillar_2_challenges' => 'nullable|array',
+            'pillar_2_narrative' => 'nullable|string',
+            'pillar_3_learning' => 'nullable|array',
+            'pillar_3_narrative' => 'nullable|string',
+            'pillar_4_monitoring' => 'nullable|array',
+            'pillar_4_narrative' => 'nullable|string',
+            'pillar_5_collaboration' => 'nullable|array',
+            'pillar_5_narrative' => 'nullable|string',
+
+            'achievements_milestones' => 'nullable|string',
+            'achievements_impact' => 'nullable|string',
+            'achievements_stories' => 'nullable|string',
+            'achievements_points' => 'nullable|string',
+            'achievements_narrative' => 'nullable|string',
+
+            'challenges_operational' => 'nullable|string',
+            'challenges_resources' => 'nullable|string',
+            'challenges_risks' => 'nullable|string',
+            'challenges_points' => 'nullable|string',
+            'challenges_narrative' => 'nullable|string',
+
+            'learning_lessons' => 'nullable|string',
+            'learning_feedback' => 'nullable|string',
+            'learning_innovation' => 'nullable|string',
+            'learning_points' => 'nullable|string',
+            'learning_narrative' => 'nullable|string',
+
+            'mne_performance' => 'nullable|string',
+            'mne_data_quality' => 'nullable|string',
+            'mne_evaluation_plans' => 'nullable|string',
+            'mne_points' => 'nullable|string',
+            'mne_narrative' => 'nullable|string',
+
+            'collab_projects' => 'nullable|string',
+            'collab_partnerships' => 'nullable|string',
+            'collab_cross_learning' => 'nullable|string',
+            'collab_points' => 'nullable|string',
+            'collab_narrative' => 'nullable|string',
+        ]);
+
+        if (!empty($validated['project_id']) && !$user->canAccessProject($validated['project_id'])) {
+            abort(403, 'Unauthorized. You are not assigned to this project.');
+        }
+
+        $validated['location'] = $validated['location'] ?? $request->input('venue') ?? null;
+        unset($validated['venue']);
+        $validated['user_id'] = $user->id;
+        $validated['status'] = ActivityEntry::STATUS_DRAFT;
+        $validated['activity_type'] = $validated['activity_type'] ?? 'activity';
+
+        $draftToken = $request->input('draft_token') ?: $request->input('token');
+        $entry = null;
+
+        if ($draftToken) {
+            $entry = ActivityEntry::drafts()
+                ->where('token', $draftToken)
+                ->where(function ($q) use ($user) {
+                    $q->where('user_id', $user->id);
+                    if ($user->hasAdminAccess()) {
+                        $q->orWhereNotNull('id');
+                    }
+                })
+                ->first();
+        }
+
+        if ($entry) {
+            $entry->update($validated);
+        } else {
+            $entry = ActivityEntry::create($validated);
+        }
+
+        if ($request->expectsJson()) {
+            return response()->json([
+                'success' => true,
+                'token' => $entry->token,
+                'saved_at' => $entry->updated_at->format('H:i'),
+                'edit_url' => route('programmes.activities.edit', $entry->token),
+            ]);
+        }
+
+        return redirect()->route('programmes.hub', ['tab' => 'drafts'])
+            ->with('success', 'Draft saved to your Drafts folder.');
     }
 
     /**
@@ -645,15 +775,20 @@ class ProgrammesMeetingController extends Controller
         $user = Auth::user();
         $activity = ActivityEntry::with('project')->where('token', $token)->firstOrFail();
 
-        if ($user && !$user->canAccessProject($activity->project_id)) {
-            abort(403, 'Unauthorized.');
+        if ($user) {
+            $canAccess = $activity->project_id
+                ? $user->canAccessProject($activity->project_id)
+                : ($activity->user_id === $user->id || $user->hasAdminAccess());
+            if (!$canAccess) {
+                abort(403, 'Unauthorized.');
+            }
         }
 
         $projects = $user->hasAdminAccess()
             ? Project::active()->with(['parent', 'children'])->orderBy('name')->get()
             : Project::active()->with(['parent', 'children'])->forUser($user)->orderBy('name')->get();
 
-        return view('programmes.activity_entry_form', [
+        return view('projects.entries.form', [
             'projects' => $projects,
             'preselectedProject' => $activity->project,
             'slidesConfig' => self::$slidesConfig,
@@ -670,7 +805,10 @@ class ProgrammesMeetingController extends Controller
         $user = Auth::user();
         $activity = ActivityEntry::where('token', $token)->firstOrFail();
 
-        if (!$user->canAccessProject($activity->project_id)) {
+        $canAccess = $activity->project_id
+            ? $user->canAccessProject($activity->project_id)
+            : ($activity->user_id === $user->id || $user->hasAdminAccess());
+        if (!$canAccess) {
             abort(403, 'Unauthorized.');
         }
 
@@ -755,9 +893,16 @@ class ProgrammesMeetingController extends Controller
                 : 'single_day';
         }
 
+        $wasDraft = $activity->isDraft();
+        $validated['status'] = ActivityEntry::STATUS_SUBMITTED;
+
         $activity->update($validated);
 
-        return redirect()->route('programmes.hub')->with('success', "Activity '{$activity->activity_title}' updated successfully.");
+        $msg = $wasDraft
+            ? "Draft '{$activity->activity_title}' submitted successfully."
+            : "Activity '{$activity->activity_title}' updated successfully.";
+
+        return redirect()->route('programmes.hub')->with('success', $msg);
     }
 
     /**
@@ -768,13 +913,21 @@ class ProgrammesMeetingController extends Controller
         $user = Auth::user();
         $activity = ActivityEntry::where('token', $token)->firstOrFail();
 
-        if (!$user->canAccessProject($activity->project_id)) {
+        $canAccess = $activity->project_id
+            ? $user->canAccessProject($activity->project_id)
+            : ($activity->user_id === $user->id || $user->hasAdminAccess());
+        if (!$canAccess) {
             abort(403, 'Unauthorized.');
         }
 
+        $wasDraft = $activity->isDraft();
         $activity->delete();
 
-        return redirect()->back(fallback: route('programmes.hub', ['tab' => 'activities']))->with('success', 'Activity entry deleted successfully.');
+        $fallback = $wasDraft
+            ? route('programmes.hub', ['tab' => 'drafts'])
+            : route('programmes.hub', ['tab' => 'activities']);
+
+        return redirect()->back(fallback: $fallback)->with('success', $wasDraft ? 'Draft deleted successfully.' : 'Activity entry deleted successfully.');
     }
 
     /**
@@ -1199,7 +1352,7 @@ class ProgrammesMeetingController extends Controller
             $totalEntriesCount = 0;
 
             foreach ($unitProjects as $pItem) {
-                $entriesQuery = $pItem->activityEntries();
+                $entriesQuery = $pItem->activityEntries()->submitted();
                 if ($interval !== 'all') {
                     $entriesQuery->filterInterval($interval, $filterParams);
                 }

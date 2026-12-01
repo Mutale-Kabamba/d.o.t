@@ -580,4 +580,74 @@ class ProgrammesMeetingTest extends TestCase
         $resUnauthPost = $this->actingAs($otherOfficer)->post(route('projects.entries.store', $project->id), $postData);
         $resUnauthPost->assertStatus(403);
     }
+
+    /**
+     * Test Drafts folder saves unfinished/partial logs and allows resuming where one left off.
+     */
+    public function test_drafts_folder_saves_unfinished_logs_and_resumes_to_submission(): void
+    {
+        $officer = User::factory()->create(['role' => User::ROLE_PROJECT_OFFICER]);
+        $project = Project::create(['name' => 'Drafts Test Project', 'status' => 'active']);
+        $project->users()->attach($officer->id);
+
+        // 1. Autosave a completely partial draft (no project_id, no title, no date yet)
+        $resDraft1 = $this->actingAs($officer)->postJson(route('programmes.activities.save_draft'), [
+            'achievements_milestones' => '• Started drafting milestone notes',
+        ]);
+        $resDraft1->assertStatus(200)->assertJson(['success' => true]);
+        $token = $resDraft1->json('token');
+        $this->assertNotEmpty($token);
+
+        // 2. Update the same draft with a title and project
+        $resDraft2 = $this->actingAs($officer)->postJson(route('programmes.activities.save_draft'), [
+            'draft_token' => $token,
+            'project_id' => $project->id,
+            'activity_title' => 'Unfinished Community Outreach',
+            'achievements_milestones' => '• Started drafting milestone notes',
+        ]);
+        $resDraft2->assertStatus(200)->assertJson(['success' => true, 'token' => $token]);
+        $this->assertEquals(1, ActivityEntry::where('token', $token)->count());
+
+        // 3. Draft appears in Drafts folder, NOT in Activity Logs or Projector
+        $resDraftsTab = $this->actingAs($officer)->get(route('programmes.hub', ['tab' => 'drafts']));
+        $resDraftsTab->assertStatus(200);
+        $resDraftsTab->assertSee('Unfinished Community Outreach');
+        $resDraftsTab->assertSee('Continue Editing');
+
+        $resActivitiesTab = $this->actingAs($officer)->get(route('programmes.hub', ['tab' => 'activities']));
+        $resActivitiesTab->assertStatus(200);
+        $resActivitiesTab->assertDontSee('Unfinished Community Outreach');
+
+        $resProjector = $this->actingAs($officer)->get(route('programmes.projector'));
+        $resProjector->assertStatus(200);
+        $resProjector->assertDontSee('Started drafting milestone notes');
+
+        // 4. Resume draft from edit route
+        $resResume = $this->actingAs($officer)->get(route('programmes.activities.edit', $token));
+        $resResume->assertStatus(200);
+        $resResume->assertSee('Unfinished Community Outreach');
+        $resResume->assertSee('Started drafting milestone notes');
+
+        // 5. Submit the draft to promote it to a submitted activity
+        $resSubmit = $this->actingAs($officer)->put(route('programmes.activities.update', $token), [
+            'project_id' => $project->id,
+            'activity_title' => 'Completed Community Outreach',
+            'activity_date' => '2026-05-10',
+            'achievements_milestones' => '• Completed milestone notes',
+        ]);
+        $resSubmit->assertRedirect(route('programmes.hub'));
+
+        $entry = ActivityEntry::where('token', $token)->firstOrFail();
+        $this->assertFalse($entry->isDraft());
+        $this->assertEquals(ActivityEntry::STATUS_SUBMITTED, $entry->status);
+
+        // No longer in Drafts folder; now in Activity Logs
+        $resDraftsAfter = $this->actingAs($officer)->get(route('programmes.hub', ['tab' => 'drafts']));
+        $resDraftsAfter->assertSee('0 drafts');
+        $resDraftsAfter->assertSee('No saved drafts');
+        $resDraftsAfter->assertDontSee('Continue Editing');
+
+        $resActivitiesAfter = $this->actingAs($officer)->get(route('programmes.hub', ['tab' => 'activities']));
+        $resActivitiesAfter->assertSee('Completed Community Outreach');
+    }
 }
